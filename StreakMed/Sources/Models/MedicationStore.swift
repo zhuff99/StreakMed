@@ -168,6 +168,10 @@ extension Medication {
 // MARK: - MedicationStore
 
 final class MedicationStore: ObservableObject {
+    /// The app's store. Shared so a notification action handled in the
+    /// background (lock-screen "Mark as Taken") uses the same instance as the UI.
+    static let shared = MedicationStore(context: PersistenceController.shared.container.viewContext)
+
     let viewContext: NSManagedObjectContext
 
     @Published var medications:  [Medication] = []
@@ -364,39 +368,54 @@ final class MedicationStore: ObservableObject {
         // Manually fire objectWillChange because Set mutations don't always trigger @Published
         objectWillChange.send()
 
-        // Skipping today should silence today's reminders and "still haven't
-        // taken" nags; unskipping brings back the ones still ahead.
-        let cal = Calendar.current
-        if cal.isDate(date, inSameDayAs: DebugDateManager.shared.currentDate) {
-            for med in medications where med.isScheduled(on: date) {
-                if skippedDays.contains(key) {
-                    for i in 0..<med.doseSlots { NotificationManager.shared.cancelTodayNotification(for: med, doseIndex: i) }
-                } else {
-                    NotificationManager.shared.cancelAllNotifications(for: med)
-                    NotificationManager.shared.scheduleNotification(for: med)
-                    requietTakenDoses(of: med)
-                }
-            }
-        }
+        // Skipping today silences today's reminders and nags; unskipping restores them.
+        rescheduleAllNotifications()
         updateBestStreak()
         updateWidgetSnapshot()
     }
 
-    /// Rebuilds every reminder (settings change, daily refresh, permission
-    /// granted) without re-arming doses already logged today. Always use this
-    /// instead of NotificationManager.rescheduleAll directly.
-    func rescheduleAllNotifications() {
-        NotificationManager.shared.rescheduleAll(medications: medications)
-        medications.forEach { requietTakenDoses(of: $0) }
+    /// True while a batch (Mark All, a notification's Mark All Taken) logs
+    /// several doses — they share one reschedule at the end.
+    private var batching = false
+
+    /// Rebuilds every reminder from the current meds + what's logged. Called
+    /// after every change (taken/undo/add/edit/delete/skip/settings) and on
+    /// each app open; grouped by time, see NotificationManager.rebuild.
+    func rescheduleAllNotifications(completion: (() -> Void)? = nil) {
+        guard !batching else { return }
+        NotificationManager.shared.rebuild(
+            meds: medications,
+            takenKeys: { [weak self] day in self?.takenDoseKeys(on: day) ?? [] },
+            isSkipped: { [weak self] day in self?.isSkipped(day) ?? false },
+            completion: completion)
     }
 
-    /// scheduleNotification re-arms every dose; doses already logged today
-    /// (or a skipped today) shouldn't fire again later today.
-    func requietTakenDoses(of med: Medication, except skipIndex: Int? = nil) {
-        let today = DebugDateManager.shared.currentDate
-        for i in 0..<med.doseSlots where i != skipIndex && (isTaken(med, doseIndex: i) || isSkipped(today)) {
-            NotificationManager.shared.cancelTodayNotification(for: med, doseIndex: i)
+    /// Dose keys ("<med UUID>|<index>") logged as taken on `day`.
+    func takenDoseKeys(on day: Date) -> Set<String> {
+        let cal   = Calendar.current
+        let start = cal.startOfDay(for: day)
+        let req: NSFetchRequest<DoseLog> = DoseLog.fetchRequest()
+        req.predicate = NSPredicate(
+            format: "scheduledDate >= %@ AND scheduledDate < %@ AND status == 'taken'",
+            start as NSDate, cal.date(byAdding: .day, value: 1, to: start)! as NSDate)
+        let logs = (try? viewContext.fetch(req)) ?? []
+        return Set(logs.compactMap { log in
+            log.medication.flatMap { NotificationManager.doseKey($0, Int(log.doseIndex)) }
+        })
+    }
+
+    /// Logs every dose listed by a notification's Mark (All) Taken button.
+    func markTaken(doseKeys keys: [String]) {
+        batching = true
+        for key in keys {
+            let parts = key.split(separator: "|")
+            guard parts.count == 2, let uuid = UUID(uuidString: String(parts[0])),
+                  let index = Int(parts[1]),
+                  let med = medications.first(where: { $0.id == uuid }) else { continue }
+            markTaken(med, doseIndex: index)   // guards against double-logging
         }
+        batching = false
+        rescheduleAllNotifications()
     }
 
     init(context: NSManagedObjectContext) {
@@ -567,17 +586,18 @@ final class MedicationStore: ObservableObject {
         updateBestStreak()
         updateWidgetSnapshot()
 
-        // Quiet this dose's reminders for the rest of today — but only if the
-        // log IS for today. A widget tap replayed a day late would otherwise
-        // silence today's reminder for a dose that's still due.
-        if Calendar.current.isDate(now, inSameDayAs: DebugDateManager.shared.currentDate) {
-            NotificationManager.shared.cancelTodayNotification(for: med, doseIndex: doseIndex)
-        }
+        // Drop this dose from its group's remaining reminders (rebuild works
+        // from logged state, so a widget tap replayed a day late can't silence
+        // today's reminder).
+        rescheduleAllNotifications()
     }
 
     /// Marks every pending dose for today as taken in one batch (called by "Mark All Taken").
     func markAllTaken() {
+        batching = true
         pendingDoseItems.forEach { markTaken($0.medication, doseIndex: $0.doseIndex) }
+        batching = false
+        rescheduleAllNotifications()
     }
 
     // MARK: - Undo taken
@@ -600,11 +620,8 @@ final class MedicationStore: ObservableObject {
         updateBestStreak()
         updateWidgetSnapshot()
 
-        // Re-arm this med's reminders, then re-quiet any of its other doses
-        // already taken today (scheduleNotification resets every dose slot).
-        NotificationManager.shared.cancelAllNotifications(for: med)
-        NotificationManager.shared.scheduleNotification(for: med)
-        requietTakenDoses(of: med, except: doseIndex)
+        // The dose is due again: bring it back into its group's reminders
+        rescheduleAllNotifications()
     }
 
     // MARK: - Streak
@@ -944,7 +961,7 @@ final class MedicationStore: ObservableObject {
         fetchMedications()
         updateBestStreak()
         updateWidgetSnapshot()
-        NotificationManager.shared.scheduleNotification(for: med)
+        rescheduleAllNotifications()
     }
 
     func updateMedication(
@@ -969,20 +986,18 @@ final class MedicationStore: ObservableObject {
         fetchMedications()
         updateBestStreak()
         updateWidgetSnapshot()
-        NotificationManager.shared.cancelAllNotifications(for: med)
-        NotificationManager.shared.scheduleNotification(for: med)
-        requietTakenDoses(of: med)   // an edit must not re-arm doses already taken today
+        rescheduleAllNotifications()   // logged state is respected, so taken doses stay quiet
     }
 
     /// Soft-deletes a medication by setting isActive = false rather than removing
     /// the CoreData object, so historical DoseLogs for it are preserved in the database.
     func deleteMedication(_ med: Medication) {
-        NotificationManager.shared.cancelAllNotifications(for: med)
         med.isActive = false
         save()
         fetchMedications()
         updateBestStreak()
         updateWidgetSnapshot()
+        rescheduleAllNotifications()   // drops it from every group (and clears its delivered alerts)
     }
 
     // MARK: - Persistence

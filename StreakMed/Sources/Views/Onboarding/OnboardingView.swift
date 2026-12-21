@@ -531,6 +531,7 @@ struct OnboardingFaceID: View {
                 OnboardingCTA(label: enableLabel, style: .primary) {
                     // No passcode on the device → nothing to unlock with; skip.
                     biometricLockEnabled = LockScreenView.canLock
+                    NotificationManager.shared.registerCategories()   // lock-screen "Mark as Taken" now needs Face ID
                     onComplete()
                 }
 

@@ -1,3 +1,4 @@
+import UIKit
 import UserNotifications
 import CoreData
 
@@ -42,29 +43,9 @@ final class NotificationManager: NSObject {
 
     var permissionStatus: UNAuthorizationStatus = .notDetermined
 
-    /// "Mark as Taken" tapped while the app wasn't running: the response can
-    /// arrive before ContentView is listening, so it's parked here too.
-    var pendingMarkTakenID: String?
-
     /// Clears the red app-icon badge (every reminder sets it to 1).
     func clearBadge() {
         UNUserNotificationCenter.current().setBadgeCount(0)
-    }
-
-    /// Maps any reminder ID ("…_dose_1", "…_dose_1_followup", "…_dose_1_snooze")
-    /// back to its medication + dose index.
-    func doseFor(notificationID id: String, in meds: [Medication]) -> (Medication, Int)? {
-        var base = id
-        while base.hasSuffix("_snooze") { base = String(base.dropLast("_snooze".count)) }
-        if let r = base.range(of: #"_wd[1-7]$"#, options: .regularExpression) { base.removeSubrange(r) }
-        if base.hasSuffix("_followup") { base = String(base.dropLast("_followup".count)) }
-        for med in meds {
-            guard let medBase = med.notificationID else { continue }
-            for i in 0..<med.doseSlots where base == doseNotifID(baseID: medBase, doseIndex: i) {
-                return (med, i)
-            }
-        }
-        return nil
     }
 
     func checkPermissionStatus(completion: @escaping (UNAuthorizationStatus) -> Void) {
@@ -76,41 +57,54 @@ final class NotificationManager: NSObject {
         }
     }
 
-    // MARK: - Schedule
-    //
-    // Every dose has two reminder streams: the reminder (dose time − lead) and
-    // the missed-dose follow-up (dose time + N hours). A daily med gets one
-    // repeating [hour, minute] trigger per stream (ID "…_dose_i"). A med on
-    // specific weekdays gets one repeating [weekday, hour, minute] trigger per
-    // weekday (ID "…_dose_i_wdN", N = dose weekday) — before 1.2.1 those meds
-    // were reminded and nagged every day of the week.
+    // MARK: - Dose keys
 
-    private func reminderContent(for med: Medication, name: String, doseIndex: Int,
-                                 totalDoses: Int, leadMinutes: Int) -> UNMutableNotificationContent {
-        let content        = UNMutableNotificationContent()
-        content.title      = notifTitle(name: name, doseIndex: doseIndex,
-                                        totalDoses: totalDoses, leadMinutes: leadMinutes)
-        content.body       = med.dose == nil ? "Don't forget your medication." : "Take \(med.doseLabel)"
-        content.sound      = .default
-        content.badge      = 1
-        // Dose times are exactly what Apple's time-sensitive level is
-        // for — these break through Focus modes (user-revocable per app).
-        content.interruptionLevel  = .timeSensitive
-        content.categoryIdentifier = "MEDICATION_REMINDER"
-        return content
+    /// Stable key for one dose slot: "<med UUID>|<dose index>". Carried in each
+    /// notification's userInfo["doses"] so actions know exactly what to log.
+    static func doseKey(_ med: Medication, _ index: Int) -> String? {
+        med.id.map { "\($0.uuidString)|\(index)" }
     }
 
-    private func followUpContent(name: String, doseIndex: Int, totalDoses: Int) -> UNMutableNotificationContent {
-        let content   = UNMutableNotificationContent()
-        content.title = totalDoses > 1
-            ? "Still haven't taken \(name) · Dose \(doseIndex + 1)"
-            : "Still haven't taken \(name)"
-        content.body  = "Don't let your streak slip — log your dose when you're ready."
-        content.sound = .default
-        content.badge = 1
-        content.interruptionLevel  = .timeSensitive
-        content.categoryIdentifier = "MEDICATION_REMINDER"   // Mark as Taken works here too
-        return content
+    /// Notifications scheduled by 1.2.1 or earlier have no userInfo; map their
+    /// IDs ("<notificationID>_dose_1[_followup][_wdN][_snooze]") to a dose key.
+    func legacyDoseKey(notificationID id: String, in meds: [Medication]) -> String? {
+        var base = id
+        while base.hasSuffix("_snooze") { base = String(base.dropLast("_snooze".count)) }
+        if let r = base.range(of: #"_wd[1-7]$"#, options: .regularExpression) { base.removeSubrange(r) }
+        if base.hasSuffix("_followup") { base = String(base.dropLast("_followup".count)) }
+        for med in meds {
+            guard let medBase = med.notificationID else { continue }
+            for i in 0..<med.doseSlots where base == "\(medBase)_dose_\(i)" {
+                return Self.doseKey(med, i)
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Schedule (grouped by time)
+    //
+    // Doses due at the same time share ONE notification ("Time for your meds:
+    // A, B, C" + Mark All Taken) instead of one per med — three meds at 8 AM
+    // used to buzz three times. There are two streams per time: the reminder
+    // (dose time − lead) and the missed-dose follow-up (dose time + N hours).
+    //
+    // Everything is rebuilt from scratch on every change (dose taken/undone,
+    // med added/edited/deleted, skip day, settings, each app open):
+    //   • same meds every day at a time → one daily trigger   "grp_r_0800"
+    //   • otherwise one weekly trigger per weekday            "grp_r_0800_wd3"
+    //   • a dose day whose occurrence is still ahead but has doses already
+    //     logged (or the day skipped): that weekday becomes a one-shot today
+    //     listing only what's left ("…_wd3_now") + a one-shot for next week;
+    //     the other six days keep repeating, so reminders continue even if
+    //     the app isn't opened for days (the old "took it early" gap).
+
+    private struct Slot {
+        let med: Medication
+        let index: Int
+        let key: String
+        let minute: Int          // dose time, minutes after midnight
+        let days: Set<Int>       // Calendar weekdays (1 = Sunday)
+        let totalDoses: Int
     }
 
     private var followUpMinutes: Int? {
@@ -119,114 +113,226 @@ final class NotificationManager: NSObject {
         return max(1, h == 0 ? 2 : h) * 60
     }
 
-    /// Adds one reminder stream firing `offsetMinutes` from `doseTime` on every
-    /// day the med is scheduled. `quietToday`: today's dose is already logged,
-    /// so if today's occurrence is still ahead, that one entry becomes a
-    /// one-shot at its next occurrence (rescheduleAll restores the repeat the
-    /// next day the app opens).
-    private func addStream(id: String, content: UNNotificationContent, med: Medication,
-                           doseTime: Date, offsetMinutes: Int, quietToday: Bool) {
+    /// Serial: rebuilds never interleave (a stale pending list could otherwise
+    /// leave an old request behind).
+    private let scheduleQueue = DispatchQueue(label: "streakmed.notifications")
+
+    /// Rebuilds every dose reminder. Call on the main thread (reads CoreData).
+    /// - takenKeys: dose keys logged on a given day. isSkipped: user skip days.
+    func rebuild(meds: [Medication],
+                 takenKeys: (Date) -> Set<String>,
+                 isSkipped: (Date) -> Bool,
+                 completion: (() -> Void)? = nil) {
         let cal   = Calendar.current
         let now   = Date()
         let today = cal.startOfDay(for: now)
-        let dc    = cal.dateComponents([.hour, .minute], from: doseTime)
-        func fire(onDoseDay day: Date) -> Date {
-            let dose = cal.date(bySettingHour: dc.hour ?? 8, minute: dc.minute ?? 0, second: 0, of: day) ?? day
-            return dose.addingTimeInterval(TimeInterval(offsetMinutes * 60))
-        }
-        func add(_ id: String, _ trigger: UNNotificationTrigger) {
-            let req = UNNotificationRequest(identifier: id, content: content, trigger: trigger)
-            UNUserNotificationCenter.current().add(req) { error in
-                #if DEBUG
-                if let error { print("[StreakMed] Notification schedule error \(id): \(error)") }
-                #endif
+        let yesterday = cal.date(byAdding: .day, value: -1, to: today)!
+
+        // What's already handled per dose day (nil = whole day skipped)
+        var done: [Date: Set<String>?] = [:]
+        // updateValue, not subscript: `done[d] = nil` would delete the entry
+        for d in [yesterday, today] { done.updateValue(isSkipped(d) ? nil : takenKeys(d), forKey: d) }
+        let takenRecently = takenKeys(today).union(takenKeys(yesterday))
+
+        var requests: [UNNotificationRequest] = []
+        var activeKeys = Set<String>()
+
+        if Self.remindersEnabled {
+            let slots: [Slot] = meds.flatMap { med -> [Slot] in
+                let times = med.doseTimesArray
+                return times.enumerated().compactMap { i, t in
+                    guard let key = Self.doseKey(med, i) else { return nil }
+                    let c = cal.dateComponents([.hour, .minute], from: t)
+                    return Slot(med: med, index: i, key: key,
+                                minute: (c.hour ?? 0) * 60 + (c.minute ?? 0),
+                                days: med.scheduledWeekdays, totalDoses: times.count)
+                }
+            }
+            activeKeys = Set(slots.map(\.key))
+
+            let lead = UserDefaults.standard.integer(forKey: "reminderLeadMinutes")
+            var streams: [(kind: String, offset: Int)] = [("r", -lead)]
+            if let f = followUpMinutes { streams.append(("f", f)) }
+
+            for (kind, offset) in streams {
+                for (minute, group) in Dictionary(grouping: slots, by: \.minute) {
+                    let base = String(format: "grp_%@_%02d%02d", kind, minute / 60, minute % 60)
+                    func fire(_ doseDay: Date) -> Date {
+                        let dose = cal.date(bySettingHour: minute / 60, minute: minute % 60, second: 0, of: doseDay) ?? doseDay
+                        return cal.date(byAdding: .minute, value: offset, to: dose) ?? dose
+                    }
+                    func due(_ w: Int) -> [Slot] {
+                        group.filter { $0.days.contains(w) }
+                             .sorted { ($0.med.sortOrder, $0.index) < ($1.med.sortOrder, $1.index) }
+                    }
+                    func content(_ items: [Slot]) -> UNMutableNotificationContent {
+                        makeContent(items, kind: kind, lead: lead)
+                    }
+
+                    // Dose days still ahead with something already logged/skipped
+                    var overrides: [Int: (doseDay: Date, remaining: [Slot])] = [:]
+                    for d in [yesterday, today] where fire(d) > now {
+                        let w = cal.component(.weekday, from: d)
+                        let items = due(w)
+                        guard !items.isEmpty, let entry = done[d] else { continue }
+                        let remaining = entry.map { logged in items.filter { !logged.contains($0.key) } } ?? []
+                        if remaining.count < items.count { overrides[w] = (d, remaining) }
+                    }
+
+                    let perDay = (1...7).map { due($0).map(\.key) }
+                    if overrides.isEmpty, !perDay[0].isEmpty, Set(perDay).count == 1 {
+                        // Same meds every day → one daily trigger
+                        let c = cal.dateComponents([.hour, .minute], from: fire(today))
+                        requests.append(.init(identifier: base, content: content(due(1)),
+                                              trigger: UNCalendarNotificationTrigger(dateMatching: c, repeats: true)))
+                        continue
+                    }
+                    let todayW = cal.component(.weekday, from: today)
+                    for w in 1...7 {
+                        let items = due(w)
+                        guard !items.isEmpty else { continue }
+                        let wid = "\(base)_wd\(w)"
+                        if let o = overrides[w] {
+                            if !o.remaining.isEmpty {
+                                requests.append(oneShot("\(wid)_now", at: fire(o.doseDay), content(o.remaining)))
+                            }
+                            let nextWeek = cal.date(byAdding: .day, value: 7, to: o.doseDay)!
+                            requests.append(oneShot(wid, at: fire(nextWeek), content(items)))
+                        } else {
+                            let doseDay = cal.date(byAdding: .day, value: (w - todayW + 7) % 7, to: today)!
+                            let c = cal.dateComponents([.weekday, .hour, .minute], from: fire(doseDay))
+                            requests.append(.init(identifier: wid, content: content(items),
+                                                  trigger: UNCalendarNotificationTrigger(dateMatching: c, repeats: true)))
+                        }
+                    }
+                }
             }
         }
-        func oneShot(_ id: String, at date: Date) {
-            let c = cal.dateComponents([.year, .month, .day, .hour, .minute], from: date)
-            add(id, UNCalendarNotificationTrigger(dateMatching: c, repeats: false))
+
+        // A notification is "done" once every dose it lists is logged or its
+        // meds are gone. Pending snoozes that aren't done survive the rebuild.
+        func isDone(_ userInfo: [AnyHashable: Any]) -> Bool {
+            guard let keys = userInfo["doses"] as? [String], !keys.isEmpty else { return false }
+            return keys.allSatisfy { takenRecently.contains($0) || !activeKeys.contains($0) }
         }
+        let enabled = Self.remindersEnabled
 
-        let days  = med.scheduledWeekdays
-        let todayW = cal.component(.weekday, from: today)
-        let skipTodaysOccurrence = quietToday && days.contains(todayW) && fire(onDoseDay: today) > now
+        scheduleQueue.async {
+            let center = UNUserNotificationCenter.current()
+            let wait = DispatchSemaphore(value: 0)
 
-        if days.count == 7 {
-            if skipTodaysOccurrence {
-                oneShot(id, at: fire(onDoseDay: cal.date(byAdding: .day, value: 1, to: today)!))
-            } else {
-                let c = cal.dateComponents([.hour, .minute], from: fire(onDoseDay: today))
-                add(id, UNCalendarNotificationTrigger(dateMatching: c, repeats: true))
+            var pending: [UNNotificationRequest] = []
+            center.getPendingNotificationRequests { pending = $0; wait.signal() }
+            wait.wait()
+            let stale = pending.filter { req in
+                // Keep refill alerts and still-relevant snoozes; replace the rest
+                if req.identifier.hasSuffix("_refill") { return false }
+                if req.identifier.hasSuffix("_snooze") { return !enabled || isDone(req.content.userInfo) }
+                return true
             }
-            return
-        }
-        for w in days {
-            let wid = "\(id)_wd\(w)"
-            // Next date (from today) that falls on weekday w
-            let ahead = (w - todayW + 7) % 7
-            let doseDay = cal.date(byAdding: .day, value: ahead, to: today)!
-            if w == todayW && skipTodaysOccurrence {
-                oneShot(wid, at: fire(onDoseDay: cal.date(byAdding: .day, value: 7, to: today)!))
-            } else {
-                let c = cal.dateComponents([.weekday, .hour, .minute], from: fire(onDoseDay: doseDay))
-                add(wid, UNCalendarNotificationTrigger(dateMatching: c, repeats: true))
+            center.removePendingNotificationRequests(withIdentifiers: stale.map(\.identifier))
+
+            // Clear delivered reminders that are fully taken (or whose meds are gone)
+            var delivered: [UNNotification] = []
+            center.getDeliveredNotifications { delivered = $0; wait.signal() }
+            wait.wait()
+            let finished = delivered.filter { isDone($0.request.content.userInfo) }
+            center.removeDeliveredNotifications(withIdentifiers: finished.map(\.request.identifier))
+
+            for req in requests {
+                center.add(req) { error in
+                    #if DEBUG
+                    if let error { print("[StreakMed] Notification schedule error \(req.identifier): \(error)") }
+                    #endif
+                }
             }
+            if let completion { DispatchQueue.main.async(execute: completion) }
         }
     }
 
-    /// Schedules reminders (and follow-ups) for every dose of `med`.
-    func scheduleNotification(for med: Medication) {
-        guard Self.remindersEnabled else { return }
-        for i in 0..<med.doseTimesArray.count { scheduleDose(med, doseIndex: i, quietToday: false) }
+    private func oneShot(_ id: String, at date: Date, _ content: UNNotificationContent) -> UNNotificationRequest {
+        let c = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        return .init(identifier: id, content: content,
+                     trigger: UNCalendarNotificationTrigger(dateMatching: c, repeats: false))
     }
 
-    private func scheduleDose(_ med: Medication, doseIndex: Int, quietToday: Bool) {
-        guard Self.remindersEnabled, let name = med.name, let baseID = med.notificationID else { return }
-        let times = med.doseTimesArray
-        guard doseIndex < times.count else { return }
-        let lead = UserDefaults.standard.integer(forKey: "reminderLeadMinutes")
-        addStream(id: doseNotifID(baseID: baseID, doseIndex: doseIndex),
-                  content: reminderContent(for: med, name: name, doseIndex: doseIndex,
-                                           totalDoses: times.count, leadMinutes: lead),
-                  med: med, doseTime: times[doseIndex], offsetMinutes: -lead, quietToday: quietToday)
-        if let follow = followUpMinutes {
-            addStream(id: followUpNotifID(baseID: baseID, doseIndex: doseIndex),
-                      content: followUpContent(name: name, doseIndex: doseIndex, totalDoses: times.count),
-                      med: med, doseTime: times[doseIndex], offsetMinutes: follow, quietToday: quietToday)
+    // Banner layout (iOS controls fonts/colors, so the design is all text):
+    //   Time for 3 meds · 8:00 AM
+    //   🟢 Metformin · 500 mg
+    //   🟣 Hydroxychloroquin… · 200 mg
+    //   🔵 Lisinopril · 10 mg
+    // One line per med (long names trimmed, strength dropped if the line would
+    // wrap), a dot in the med's own color, max 4 lines then "+N more".
+    private static let lineLimit = 30      // characters that fit one banner line
+    private static let nameLimit = 18
+
+    private func makeContent(_ items: [Slot], kind: String, lead: Int) -> UNMutableNotificationContent {
+        let content = UNMutableNotificationContent()
+        let time = items.first.map { Self.timeText(minute: $0.minute) } ?? ""
+
+        // The count lives in the title: an unlocked banner shows only ~2 body
+        // lines, so "3 meds" tells you what's behind the "…" at a glance.
+        let what = items.count == 1 ? "your dose" : "\(items.count) meds"
+        switch (kind, lead > 0) {
+        case ("r", false): content.title = "Time for \(what) · \(time)"
+        case ("r", true):  content.title = "\(what.prefix(1).uppercased() + what.dropFirst()) in \(lead) min · \(time)"
+        default:           content.title = items.count == 1 ? "Still need your \(time) dose"
+                                                             : "Still need \(items.count) meds · \(time)"
         }
+
+        var lines = items.map(Self.line)
+        if lines.count > 4 { lines = Array(lines.prefix(3)) + ["+ \(items.count - 3) more"] }
+        content.body = lines.joined(separator: "\n")
+
+        content.categoryIdentifier = items.count == 1 ? "MEDICATION_REMINDER" : "MEDICATION_GROUP"
+        content.userInfo = ["doses": items.map(\.key)]
+        content.threadIdentifier = "streakmed-doses"
+        content.sound = .default
+        content.badge = 1
+        // Dose times are exactly what Apple's time-sensitive level is
+        // for — these break through Focus modes (user-revocable per app).
+        content.interruptionLevel = .timeSensitive
+        return content
     }
 
-    /// Every pending/delivered ID that can belong to one dose.
-    private func allIDs(baseID: String, doseIndex: Int) -> [String] {
-        let roots = [doseNotifID(baseID: baseID, doseIndex: doseIndex),
-                     followUpNotifID(baseID: baseID, doseIndex: doseIndex)]
-        var ids: [String] = []
-        for r in roots {
-            ids.append(r)
-            for w in 1...7 { ids.append("\(r)_wd\(w)") }
+    private static func line(_ s: Slot) -> String {
+        var name = (s.med.name ?? "Medication").trimmingCharacters(in: .whitespaces)
+        if name.count > nameLimit { name = String(name.prefix(nameLimit - 1)).trimmingCharacters(in: .whitespaces) + "…" }
+        let dot = colorDot(hex: s.med.color)
+        guard s.med.dose != nil else { return "\(dot) \(name)" }
+        let full = "\(dot) \(name) · \(s.med.doseLabel)"
+        return full.count <= lineLimit ? full : "\(dot) \(name)"
+    }
+
+    private static func timeText(minute: Int) -> String {
+        let f = DateFormatter()
+        f.timeStyle = .short
+        f.dateStyle = .none
+        let d = Calendar.current.date(bySettingHour: minute / 60, minute: minute % 60, second: 0, of: Date()) ?? Date()
+        return f.string(from: d)
+    }
+
+    /// Nearest colored-circle emoji to the med's color, so each line matches
+    /// the med's dot in the app (banners can't show real colors).
+    static func colorDot(hex: String?) -> String {
+        let clean = (hex ?? "").trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        guard clean.count == 6, let v = UInt64(clean, radix: 16) else { return "⚪️" }
+        let rgb = UIColor(red: CGFloat(v >> 16 & 0xFF) / 255, green: CGFloat(v >> 8 & 0xFF) / 255,
+                          blue: CGFloat(v & 0xFF) / 255, alpha: 1)
+        var h: CGFloat = 0, sat: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        rgb.getHue(&h, saturation: &sat, brightness: &b, alpha: &a)
+        if b < 0.25 { return "⚫️" }
+        if sat < 0.2 { return "⚪️" }
+        if sat < 0.5 && b < 0.6 { return "🟤" }
+        switch h * 360 {
+        case ..<15:  return "🔴"
+        case ..<40:  return "🟠"
+        case ..<65:  return "🟡"
+        case ..<170: return "🟢"
+        case ..<250: return "🔵"
+        case ..<330: return "🟣"
+        default:     return "🔴"
         }
-        // Snoozed copies (snoozes of snoozes too)
-        return ids + ids.map { $0 + "_snooze" } + ids.map { $0 + "_snooze_snooze" }
-    }
-
-    /// The dose was logged (or the day skipped): clear its reminder, follow-up
-    /// and snoozes for today, then re-arm them from the next occurrence on.
-    func cancelTodayNotification(for med: Medication, doseIndex: Int = 0) {
-        guard let baseID = med.notificationID else { return }
-        let ids = allIDs(baseID: baseID, doseIndex: doseIndex)
-        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ids)
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
-        scheduleDose(med, doseIndex: doseIndex, quietToday: true)
-    }
-
-    /// Cancels ALL notifications for a medication (e.g. when deleting or editing it).
-    func cancelAllNotifications(for med: Medication) {
-        guard let baseID = med.notificationID else { return }
-        // Legacy single-dose ID + every per-dose variant (cover up to 10 doses)
-        var ids = [baseID, baseID + "_refill"]
-        for i in 0..<10 { ids += allIDs(baseID: baseID, doseIndex: i) }
-        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ids)
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
     }
 
     /// Fires a one-time refill reminder when the supply on hand drops to or below 7.
@@ -245,58 +351,35 @@ final class NotificationManager: NSObject {
         UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
     }
 
-    /// Re-schedules all active medications (e.g. after settings change).
-    func rescheduleAll(medications: [Medication]) {
-        UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
-        medications.forEach { scheduleNotification(for: $0) }
+    /// Runs after every rebuild already queued (used to finish a background action).
+    func afterPendingWork(_ work: @escaping () -> Void) {
+        scheduleQueue.async { DispatchQueue.main.async(execute: work) }
     }
 
     // MARK: - Notification Actions
 
-    /// Registers the action buttons that appear when the user long-presses a medication notification.
-    /// "Mark as Taken" opens the app and marks the dose; "Snooze 10 min" fires a one-off reminder.
-    /// Must be called at app launch (before any notifications are displayed).
+    /// Registers the long-press / lock-screen buttons. "Mark as Taken" / "Mark All
+    /// Taken" log the doses in the background — no unlock, no app launch — unless
+    /// StreakMed's Face ID lock is on, in which case iOS asks for Face ID first.
+    /// Re-register whenever Snooze or the Face ID lock setting changes.
     func registerCategories() {
         let snoozeOn = UserDefaults.standard.bool(forKey: "snoozeEnabled")
-        let takenAction = UNNotificationAction(
-            identifier: "MARK_TAKEN",
-            title: "Mark as Taken",
-            options: [.foreground]  // .foreground brings the app to the front when tapped
-        )
-        let snoozeAction = UNNotificationAction(
-            identifier: "SNOOZE",
-            title: "Snooze 10 min",
-            options: []             // background action — no need to open the app
-        )
-        let category = UNNotificationCategory(
-            identifier: "MEDICATION_REMINDER",
-            actions: snoozeOn ? [takenAction, snoozeAction] : [takenAction],
-            intentIdentifiers: [],
-            options: []
-        )
-        UNUserNotificationCenter.current().setNotificationCategories([category])
-    }
+        let locked   = UserDefaults.standard.bool(forKey: "biometricLockEnabled")
+        let takeOptions: UNNotificationActionOptions = locked ? [.authenticationRequired] : []
 
-    // MARK: - Helpers
-
-    private func doseNotifID(baseID: String, doseIndex: Int) -> String {
-        "\(baseID)_dose_\(doseIndex)"
-    }
-
-    private func followUpNotifID(baseID: String, doseIndex: Int) -> String {
-        "\(baseID)_dose_\(doseIndex)_followup"
-    }
-
-    private func notifTitle(name: String, doseIndex: Int, totalDoses: Int, leadMinutes: Int) -> String {
-        if leadMinutes > 0 {
-            return totalDoses > 1
-                ? "\(name) (dose \(doseIndex + 1)) in \(leadMinutes) min"
-                : "\(name) in \(leadMinutes) min"
+        let snooze = UNNotificationAction(identifier: "SNOOZE", title: "Snooze 10 min", options: [])
+        func category(_ id: String, takeTitle: String) -> UNNotificationCategory {
+            let take = UNNotificationAction(identifier: "MARK_TAKEN", title: takeTitle, options: takeOptions)
+            return UNNotificationCategory(identifier: id,
+                                          actions: snoozeOn ? [take, snooze] : [take],
+                                          intentIdentifiers: [], options: [])
         }
-        return totalDoses > 1
-            ? "Time for \(name) · Dose \(doseIndex + 1) of \(totalDoses)"
-            : "Time for \(name)"
+        UNUserNotificationCenter.current().setNotificationCategories([
+            category("MEDICATION_REMINDER", takeTitle: "Mark as Taken"),
+            category("MEDICATION_GROUP",    takeTitle: "Mark All Taken"),
+        ])
     }
+
 }
 
 // MARK: - UNUserNotificationCenterDelegate
@@ -312,9 +395,8 @@ extension NotificationManager: UNUserNotificationCenterDelegate {
         completionHandler([.banner, .sound, .badge])
     }
 
-    /// Handles the user tapping a notification or one of its action buttons.
-    /// "MARK_TAKEN" posts a NotificationCenter event so HomeView can mark the dose.
-    /// "SNOOZE" schedules a one-off follow-up 10 minutes later.
+    /// Handles a tap on a notification or one of its buttons. MARK_TAKEN runs in
+    /// the background (works from the lock screen) and logs every dose listed.
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse,
@@ -322,22 +404,27 @@ extension NotificationManager: UNUserNotificationCenterDelegate {
     ) {
         switch response.actionIdentifier {
         case "MARK_TAKEN":
-            // Broadcast the notification identifier so the correct medication can be looked up
-            // A stale banner from a previous day would log *today's* dose;
-            // just open the app instead.
-            if Calendar.current.isDateInToday(response.notification.date) {
-                pendingMarkTakenID = response.notification.request.identifier
+            let request = response.notification.request
+            let notifDate = response.notification.date
+            DispatchQueue.main.async {
+                // A stale banner from a previous day would log *today's* doses — skip it.
+                guard Calendar.current.isDateInToday(notifDate) else { completionHandler(); return }
+                let store = MedicationStore.shared
+                store.refresh()   // the app may have been asleep since yesterday
+                var keys = request.content.userInfo["doses"] as? [String] ?? []
+                if keys.isEmpty, let legacy = self.legacyDoseKey(notificationID: request.identifier,
+                                                                 in: store.medications) {
+                    keys = [legacy]
+                }
+                store.markTaken(doseKeys: keys)
+                self.afterPendingWork(completionHandler)
             }
-            NotificationCenter.default.post(
-                name: .didReceiveMarkTakenAction,
-                object: response.notification.request.identifier
-            )
         case "SNOOZE":
             scheduleSnooze(for: response.notification.request)
+            completionHandler()
         default:
-            break
+            completionHandler()
         }
-        completionHandler()
     }
 
     /// Clones the original notification content and fires it again after 600 seconds (10 min).
@@ -352,7 +439,6 @@ extension NotificationManager: UNUserNotificationCenterDelegate {
 
 // MARK: - Notification names
 extension Notification.Name {
-    static let didReceiveMarkTakenAction = Notification.Name("StreakMed.didReceiveMarkTakenAction")
     /// Posted by HomeEmptyState's "Add Medications" button to switch the root tab to Meds
     static let navigateToMeds = Notification.Name("StreakMed.navigateToMeds")
 }

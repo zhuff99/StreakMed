@@ -293,7 +293,7 @@ struct SettingsView: View {
                             get: { biometricLockEnabled },
                             set: { on in
                                 if on && !LockScreenView.canLock { showNoPasscodeAlert = true }
-                                else { biometricLockEnabled = on; store.updateWidgetSnapshot() }
+                                else { biometricLockEnabled = on; store.updateWidgetSnapshot(); NotificationManager.shared.registerCategories() }   // lock-screen action asks for Face ID when on
                             }
                         )
                     )

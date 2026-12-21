@@ -52,9 +52,7 @@ struct ContentView: View {
     @State private var unlockedMilestone: Int = 0
 
     init() {
-        _store = StateObject(
-            wrappedValue: MedicationStore(context: PersistenceController.shared.container.viewContext)
-        )
+        _store = StateObject(wrappedValue: MedicationStore.shared)
         #if DEBUG
         // `-tab settings` launch argument opens the app on a given tab (headless UI checks).
         let args = ProcessInfo.processInfo.arguments
@@ -136,8 +134,7 @@ struct ContentView: View {
         // Lock on first launch if the feature is enabled.
         .onAppear {
             if biometricLockEnabled { isLocked = true }
-            // Cold launch from a notification action / badge earned during init
-            handlePendingMarkTaken()
+            // Badge earned during init (e.g. a widget or lock-screen dose)
             if let m = store.newlyUnlockedBadge {
                 unlockedMilestone = m
                 showBadgeUnlock = true
@@ -173,42 +170,18 @@ struct ContentView: View {
         } message: {
             Text("StreakMed couldn't load your saved medications this time. Your data is still on your phone. Please close the app fully and reopen it — anything you change right now won't be saved.")
         }
-        // Handle "Mark as Taken" tapped directly on the notification banner.
-        // NotificationManager posts this event with the notification identifier as its object;
-        // we look up the matching medication + dose index and record it as taken.
-        .onReceive(NotificationCenter.default.publisher(for: .didReceiveMarkTakenAction)) { _ in
-            handlePendingMarkTaken()
-        }
     }
 
     // MARK: - Helpers
 
-    /// Refreshes store data and, once per day, converts any one-shot "tomorrow" notification
-    /// triggers back into proper repeating daily reminders.
-    /// "Mark as Taken" from a reminder, follow-up or snoozed copy.
-    private func handlePendingMarkTaken() {
-        guard let id = NotificationManager.shared.pendingMarkTakenID else { return }
-        NotificationManager.shared.pendingMarkTakenID = nil
-        store.refresh()   // the app may have been asleep since yesterday
-        if let (med, i) = NotificationManager.shared.doseFor(notificationID: id, in: store.medications) {
-            store.markTaken(med, doseIndex: i)
-        }
-    }
-
+    /// Refreshes store data and rebuilds reminders on every app open — cheap,
+    /// and it rolls the one-shot "next week" entries forward and picks up
+    /// anything logged from the widget or the lock screen.
     private func refreshAndReschedule() {
         store.refresh()
         NotificationManager.shared.clearBadge()
-        let cal          = Calendar.current
-        let today        = cal.startOfDay(for: Date())
-        // "_v2": 1.2.1 changed trigger IDs (weekday-aware), so every install
-        // reschedules once on first launch instead of waiting for tomorrow.
-        let lastKey      = "lastNotifRescheduleDate_v2"
-        let lastSchedule = UserDefaults.standard.object(forKey: lastKey) as? Date ?? .distantPast
-        if !cal.isDate(lastSchedule, inSameDayAs: today) {
-            rescheduleNotifications()
-            UserDefaults.standard.set(today, forKey: lastKey)
-        }
-        lastKnownDay = today
+        rescheduleNotifications()
+        lastKnownDay = Calendar.current.startOfDay(for: Date())
 
         // Reminders on but iOS never asked (e.g. "Not now" in onboarding) → ask once.
         NotificationManager.shared.requestIfNeeded { granted in

@@ -30,9 +30,24 @@ struct StreakMedApp: App {
                 UNUserNotificationCenter.current().getPendingNotificationRequests { reqs in
                     for r in reqs.sorted(by: { $0.identifier < $1.identifier }) {
                         let t = (r.trigger as? UNCalendarNotificationTrigger)
-                        print("NOTIF \(r.identifier.split(separator: "_").dropFirst().joined(separator: "_")) | \(r.content.title) | \(t?.dateComponents.description ?? "-") repeats=\(t?.repeats ?? false)")
+                        print("NOTIF \(r.identifier) | \(r.content.title) | \(r.content.body.replacingOccurrences(of: "\n", with: ", ")) | \(t?.dateComponents.description ?? "-") repeats=\(t?.repeats ?? false) | cat=\(r.content.categoryIdentifier)")
                     }
                     print("NOTIF total=\(reqs.count)")
+                }
+            }
+        }
+        // `-previewNotifs`: re-fire each distinct scheduled reminder 6 s after
+        // launch (background the app to see the real banners).
+        if ProcessInfo.processInfo.arguments.contains("-previewNotifs") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                UNUserNotificationCenter.current().getPendingNotificationRequests { reqs in
+                    var seen = Set<String>()
+                    for r in reqs where !r.identifier.hasPrefix("preview_")
+                        && seen.insert(r.content.title + r.content.body).inserted {
+                        UNUserNotificationCenter.current().add(UNNotificationRequest(
+                            identifier: "preview_" + r.identifier, content: r.content,
+                            trigger: UNTimeIntervalNotificationTrigger(timeInterval: 6, repeats: false)))
+                    }
                 }
             }
         }
